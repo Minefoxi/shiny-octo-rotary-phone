@@ -8,11 +8,22 @@ app = Flask(__name__)
 
 # Decode cookies from Render environment variable on startup
 COOKIE_PATH = "/tmp/cookies.txt"
-cookies_b64 = os.environ.get("YOUTUBE_COOKIES_B64")
+cookies_env = os.environ.get("YOUTUBE_COOKIES_B64", "").strip()
 
-if cookies_b64:
-    with open(COOKIE_PATH, "wb") as f:
-        f.write(base64.b64decode(cookies_b64))
+if cookies_env:
+    try:
+        # Strip accidental whitespace/newlines and auto-fix missing '=' padding
+        cleaned = "".join(cookies_env.split())
+        missing_padding = len(cleaned) % 4
+        if missing_padding:
+            cleaned += "=" * (4 - missing_padding)
+        decoded_bytes = base64.b64decode(cleaned)
+        with open(COOKIE_PATH, "wb") as f:
+            f.write(decoded_bytes)
+    except Exception:
+        # Fallback: write raw text directly if plain cookies.txt was pasted
+        with open(COOKIE_PATH, "w", encoding="utf-8") as f:
+            f.write(cookies_env)
 
 
 def get_base_ydl_opts():
@@ -25,6 +36,7 @@ def get_base_ydl_opts():
     return opts
 
 
+# 1. Health check endpoint (for Render health checks & Apps Script ping)
 @app.route("/", methods=["GET"])
 def health_check():
     return jsonify({
@@ -33,6 +45,7 @@ def health_check():
     }), 200
 
 
+# 2. Metadata endpoint for getVideoDetails()
 @app.route("/info", methods=["POST"])
 def get_info():
     data = request.get_json(silent=True) or {}
@@ -56,6 +69,7 @@ def get_info():
         return jsonify({"error": str(e)}), 500
 
 
+# 3. M4A audio download endpoint for downloadToDrive()
 @app.route("/download", methods=["POST"])
 def download_audio():
     data = request.get_json(silent=True) or {}
@@ -68,11 +82,11 @@ def download_audio():
 
     ydl_opts = get_base_ydl_opts()
     ydl_opts.update({
-        "format": "bestaudio/best",
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
         "outtmpl": output_template,
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
-            "preferredcodec": "mp3",
+            "preferredcodec": "m4a",
             "preferredquality": "192",
         }],
     })
@@ -82,24 +96,24 @@ def download_audio():
             info = ydl.extract_info(url, download=True)
             video_id = info.get("id")
             raw_title = info.get("title", "download")
-            mp3_path = os.path.join(temp_dir, f"{video_id}.mp3")
+            m4a_path = os.path.join(temp_dir, f"{video_id}.m4a")
 
         @after_this_request
         def cleanup(response):
             try:
-                if os.path.exists(mp3_path):
-                    os.remove(mp3_path)
+                if os.path.exists(m4a_path):
+                    os.remove(m4a_path)
                 os.rmdir(temp_dir)
             except Exception:
                 pass
             return response
 
         safe_title = "".join(c for c in raw_title if c.isalnum() or c in " -_").strip()
-        file_name = f"{safe_title or 'download'}.mp3"
+        file_name = f"{safe_title or 'download'}.m4a"
 
         response = send_file(
-            mp3_path,
-            mimetype="audio/mpeg",
+            m4a_path,
+            mimetype="audio/mp4",
             as_attachment=True,
             download_name=file_name
         )
