@@ -1,6 +1,5 @@
 import os
 import base64
-import re
 import tempfile
 from flask import Flask, request, jsonify, send_file, after_this_request
 import yt_dlp
@@ -11,7 +10,7 @@ COOKIE_PATH = "/tmp/cookies.txt"
 
 
 # ---------------------------------------------------------------------------
-# Cookie loading — robust against base64, urlsafe base64, and raw text.
+# Cookie loading — UTF-8 first, Latin-1 fallback per line, drop garbage lines.
 # ---------------------------------------------------------------------------
 
 def _looks_like_netscape(text):
@@ -21,7 +20,6 @@ def _looks_like_netscape(text):
     first_line = text.split("\n", 1)[0] if text else ""
     if "Netscape HTTP Cookie File" in first_line:
         return True
-    # Fallback: any early non-comment line with >=5 tabs looks like cookies.
     for line in text.split("\n")[:20]:
         stripped = line.strip()
         if stripped and not stripped.startswith("#") and stripped.count("\t") >= 5:
@@ -29,8 +27,88 @@ def _looks_like_netscape(text):
     return False
 
 
+def _byte_is_text(b):
+    """
+    Plausible text byte in a cookies.txt file:
+      - tab (0x09)
+      - printable ASCII (0x20-0x7E)
+      - printable Latin-1 (0xA0-0xFF)
+    Rejects NULs, other control chars, DEL, and C1 controls (0x80-0x9F).
+    """
+    return b == 0x09 or 0x20 <= b <= 0x7E or 0xA0 <= b <= 0xFF
+
+
+def _scan_and_salvage(decoded_bytes):
+    """
+    Line-by-line decode:
+      - UTF-8 if possible
+      - Latin-1 if every byte is text-plausible
+      - Drop the line if it contains genuine garbage
+    Returns (text, report_dict).
+    """
+    report = {
+        "utf8_lines": 0,
+        "latin1_lines": 0,
+        "dropped_lines": 0,
+        "dropped_details": [],
+        "first_bad_offset": None,
+        "first_bad_byte_hex": None,
+        "first_bad_class": None,
+    }
+
+    lines = decoded_bytes.split(b"\n")
+    byte_offset = 0
+    out = []
+
+    for lineno, line in enumerate(lines, start=1):
+        line_len = len(line) + 1  # include the '\n' we split on
+        trailing_cr = line.endswith(b"\r")
+        core = line[:-1] if trailing_cr else line
+
+        if not core:
+            out.append("")
+            byte_offset += line_len
+            continue
+
+        # 1. UTF-8 attempt for the whole line
+        try:
+            text = core.decode("utf-8")
+            report["utf8_lines"] += 1
+            out.append(text + ("\r" if trailing_cr else ""))
+            byte_offset += line_len
+            continue
+        except UnicodeDecodeError as e:
+            if report["first_bad_offset"] is None:
+                report["first_bad_offset"] = byte_offset + e.start
+                bad = core[e.start]
+                report["first_bad_byte_hex"] = f"0x{bad:02x}"
+                report["first_bad_class"] = (
+                    "latin1-text" if _byte_is_text(bad) else "garbage"
+                )
+
+        # 2. Latin-1 attempt (only if every byte is plausible text)
+        if all(_byte_is_text(b) for b in core):
+            text = core.decode("latin-1")
+            report["latin1_lines"] += 1
+            out.append(text + ("\r" if trailing_cr else ""))
+            byte_offset += line_len
+            continue
+
+        # 3. Genuine garbage — drop the line
+        bad = [(j, b) for j, b in enumerate(core) if not _byte_is_text(b)]
+        report["dropped_lines"] += 1
+        report["dropped_details"].append({
+            "line": lineno,
+            "bad_count": len(bad),
+            "bad_hex": " ".join(f"{b:02x}" for _, b in bad[:8]),
+            "preview": core[:80].decode("latin-1", errors="replace"),
+        })
+        byte_offset += line_len
+
+    return "\n".join(out), report
+
+
 def _try_decode_base64(raw):
-    """Try standard and urlsafe base64. Returns bytes or None."""
     cleaned = "".join(raw.split())
     if not cleaned:
         return None
@@ -42,11 +120,18 @@ def _try_decode_base64(raw):
         try:
             decoded = decoder(padded, **kwargs)
             if decoded:
-                print(f"[cookies] {name} base64 decode OK: {len(decoded)} bytes", flush=True)
+                print(f"[cookies] {name} base64 decode OK: {len(decoded)} bytes",
+                      flush=True)
                 return decoded
         except Exception as e:
             print(f"[cookies] {name} base64 decode failed: {e}", flush=True)
     return None
+
+
+def _write_cookie_file(text, source_label):
+    with open(COOKIE_PATH, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(f"[cookies] WROTE via {source_label} ({len(text)} chars).", flush=True)
 
 
 def _load_cookies():
@@ -58,31 +143,64 @@ def _load_cookies():
     print(f"[cookies] first 12 chars: {raw[:12]!r}", flush=True)
 
     # Strategy 1: base64 decode
-    decoded_bytes = _try_decode_base64(raw)
-    if decoded_bytes:
+    decoded = _try_decode_base64(raw)
+    if decoded:
+        # 1a. Full UTF-8 fast path
         try:
-            text = decoded_bytes.decode("utf-8")
-        except UnicodeDecodeError as e:
-            print(f"[cookies] decoded bytes are not UTF-8: {e}", flush=True)
-            text = None
-        if text is not None:
-            if _looks_like_netscape(text):
-                with open(COOKIE_PATH, "w", encoding="utf-8") as f:
-                    f.write(text)
-                print(f"[cookies] WROTE via base64 ({len(text)} chars).", flush=True)
+            text_full = decoded.decode("utf-8")
+            if _looks_like_netscape(text_full):
+                _write_cookie_file(text_full, "base64 UTF-8")
                 return True
-            print(f"[cookies] decoded text does NOT look like cookies. first 60: {text[:60]!r}",
-                  flush=True)
+            print(
+                f"[cookies] UTF-8 decode OK but not Netscape format. "
+                f"first 80: {text_full[:80]!r}",
+                flush=True,
+            )
+        except UnicodeDecodeError:
+            pass  # fall through to salvage
 
-    # Strategy 2: raw text (user pasted cookies.txt directly into the env var)
+        # 1b. Line-by-line salvage (UTF-8 → Latin-1 → drop)
+        text, report = _scan_and_salvage(decoded)
+        print(
+            f"[cookies] salvage: utf8={report['utf8_lines']} "
+            f"latin1={report['latin1_lines']} dropped={report['dropped_lines']}",
+            flush=True,
+        )
+        if report["first_bad_offset"] is not None:
+            print(
+                f"[cookies] first bad byte at offset {report['first_bad_offset']} "
+                f"= {report['first_bad_byte_hex']} "
+                f"({report['first_bad_class']})",
+                flush=True,
+            )
+        for d in report["dropped_details"]:
+            print(
+                f"[cookies]   dropped line {d['line']}: "
+                f"{d['bad_count']} bad bytes [{d['bad_hex']}] "
+                f"preview={d['preview']!r}",
+                flush=True,
+            )
+
+        if _looks_like_netscape(text):
+            _write_cookie_file(text, "salvage")
+            return True
+        print(
+            f"[cookies] salvage result does NOT look like Netscape. "
+            f"first 80: {text[:80]!r}",
+            flush=True,
+        )
+
+    # Strategy 2: env var contains raw cookies.txt text (no base64)
     if _looks_like_netscape(raw):
-        with open(COOKIE_PATH, "w", encoding="utf-8") as f:
-            f.write(raw)
-        print(f"[cookies] WROTE via raw text ({len(raw)} chars).", flush=True)
+        _write_cookie_file(raw, "raw env text")
         return True
 
-    print("[cookies] COULD NOT interpret YOUTUBE_COOKIES_B64 — no cookie file written.",
-          flush=True)
+    print(
+        "[cookies] COULD NOT recover cookies from YOUTUBE_COOKIES_B64. "
+        "Re-generate: `base64 -w 0 cookies.txt` (Linux) / "
+        "`base64 -i cookies.txt` (Mac), then paste into the Render env var.",
+        flush=True,
+    )
     return False
 
 
@@ -96,7 +214,6 @@ def _is_cookie_file_valid():
         return False
 
 
-# Run once at import. Never crash the app; yt-dlp just runs without cookies.
 try:
     _cookies_ok = _load_cookies()
 except Exception as e:
@@ -110,8 +227,10 @@ def get_base_ydl_opts():
         if _is_cookie_file_valid():
             opts["cookiefile"] = COOKIE_PATH
         else:
-            print(f"[cookies] {COOKIE_PATH} exists but is not Netscape format — "
-                  f"ignoring it.", flush=True)
+            print(
+                f"[cookies] {COOKIE_PATH} exists but is not Netscape format — ignoring.",
+                flush=True,
+            )
     return opts
 
 
@@ -130,29 +249,54 @@ def health_check():
 
 @app.route("/debug/cookies", methods=["GET"])
 def debug_cookies():
-    """Non-sensitive snapshot of cookie-loading state."""
-    raw_env = os.environ.get("YOUTUBE_COOKIES_B64", "")
-    stripped = raw_env.strip()
+    """Non-sensitive snapshot: shows WHERE base64/UTF-8 fails, never values."""
+    raw = os.environ.get("YOUTUBE_COOKIES_B64", "")
+    cleaned = "".join(raw.split())
     out = {
-        "env_var_length": len(raw_env),
-        "env_var_stripped_length": len(stripped),
-        "env_first_12": stripped[:12],
+        "env_var_len": len(raw),
+        "env_var_stripped_len": len(cleaned),
+        "env_first_16": cleaned[:16],
         "file_exists": os.path.exists(COOKIE_PATH),
     }
-    if out["file_exists"]:
+
+    if cleaned:
         try:
-            with open(COOKIE_PATH, "rb") as f:
-                content = f.read()
-            out["file_size"] = len(content)
+            padded = cleaned + "=" * (-len(cleaned) % 4)
+            decoded = base64.b64decode(padded, validate=True)
+            out["decoded_bytes"] = len(decoded)
+
             try:
-                text = content.decode("utf-8")
-                out["file_utf8"] = True
-                out["file_first_line"] = text.split("\n", 1)[0][:100]
-                out["file_looks_netscape"] = _looks_like_netscape(text[:500])
-            except UnicodeDecodeError:
-                out["file_utf8"] = False
+                decoded.decode("utf-8")
+                out["full_utf8_valid"] = True
+            except UnicodeDecodeError as e:
+                out["full_utf8_valid"] = False
+                out["first_fail_pos"] = e.start
+                out["first_fail_byte_hex"] = f"0x{decoded[e.start]:02x}"
+                out["first_fail_class"] = (
+                    "latin1-text" if _byte_is_text(decoded[e.start]) else "garbage"
+                )
+                lo = max(0, e.start - 8)
+                hi = min(len(decoded), e.start + 8)
+                out["hex_around_fail"] = " ".join(f"{b:02x}" for b in decoded[lo:hi])
+
+            text, report = _scan_and_salvage(decoded)
+            out["salvage"] = {
+                "utf8_lines": report["utf8_lines"],
+                "latin1_lines": report["latin1_lines"],
+                "dropped_lines": report["dropped_lines"],
+                "first_bad_offset": report["first_bad_offset"],
+                "first_bad_byte_hex": report["first_bad_byte_hex"],
+                "first_bad_class": report["first_bad_class"],
+                "dropped_details": report["dropped_details"],
+                "looks_like_netscape": _looks_like_netscape(text),
+            }
         except Exception as e:
-            out["file_read_error"] = str(e)
+            out["base64_error"] = str(e)
+
+    if out["file_exists"]:
+        with open(COOKIE_PATH, "rb") as f:
+            out["file_size"] = len(f.read())
+
     return jsonify(out), 200
 
 
