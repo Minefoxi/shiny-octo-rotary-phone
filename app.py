@@ -1,29 +1,80 @@
 import os
 import base64
+import re
 import tempfile
 from flask import Flask, request, jsonify, send_file, after_this_request
 import yt_dlp
 
 app = Flask(__name__)
 
-# Decode cookies from Render environment variable on startup
 COOKIE_PATH = "/tmp/cookies.txt"
-cookies_env = os.environ.get("YOUTUBE_COOKIES_B64", "").strip()
 
-if cookies_env:
+
+def _write_raw_cookies(raw: str) -> bool:
+    """Write the env var as-is (Netscape cookies.txt text)."""
     try:
-        # Strip accidental whitespace/newlines and auto-fix missing '=' padding
-        cleaned = "".join(cookies_env.split())
-        missing_padding = len(cleaned) % 4
-        if missing_padding:
-            cleaned += "=" * (4 - missing_padding)
-        decoded_bytes = base64.b64decode(cleaned)
-        with open(COOKIE_PATH, "wb") as f:
-            f.write(decoded_bytes)
-    except Exception:
-        # Fallback: write raw text directly if plain cookies.txt was pasted
         with open(COOKIE_PATH, "w", encoding="utf-8") as f:
-            f.write(cookies_env)
+            f.write(raw)
+        print(f"[cookies] Wrote raw text ({len(raw)} chars) to {COOKIE_PATH}.")
+        return True
+    except Exception as e:
+        print(f"[cookies] Failed to write raw cookies: {e}")
+        return False
+
+
+def _load_cookies() -> bool:
+    cookies_env = os.environ.get("YOUTUBE_COOKIES_B64", "").strip()
+
+    if not cookies_env:
+        print("[cookies] YOUTUBE_COOKIES_B64 not set — running without cookies.")
+        return False
+
+    # Guard 1: raw Netscape cookies.txt pasted directly into the env var.
+    # A real cookies.txt starts with a '#' comment header and has tab-separated
+    # columns. If either is present, treat the env var as plain text.
+    looks_like_raw = cookies_env.startswith("#") or "\t" in cookies_env
+    if looks_like_raw:
+        print("[cookies] Detected raw cookies.txt content — using as-is.")
+        return _write_raw_cookies(cookies_env)
+
+    # Guard 2: strict base64 character check before we even try to decode.
+    cleaned = "".join(cookies_env.split())
+    if not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", cleaned):
+        print("[cookies] Env var is not valid base64 — treating as raw text.")
+        return _write_raw_cookies(cookies_env)
+
+    # Restore missing '=' padding.
+    pad = len(cleaned) % 4
+    if pad:
+        cleaned += "=" * (4 - pad)
+
+    try:
+        # validate=True raises on any stray character — no silent stripping.
+        decoded = base64.b64decode(cleaned, validate=True)
+    except Exception as e:
+        print(f"[cookies] Base64 decode failed ({e}) — treating as raw text.")
+        return _write_raw_cookies(cookies_env)
+
+    # Guard 3: cookies.txt is a UTF-8 text file. If the decoded bytes aren't
+    # valid UTF-8, they can't be cookies — the base64 was coincidental garbage
+    # (this is exactly the case that produced your 0xdd error).
+    try:
+        decoded.decode("utf-8")
+    except UnicodeDecodeError as e:
+        print(f"[cookies] Base64 decoded to non-UTF-8 data ({e}) — treating as raw text.")
+        return _write_raw_cookies(cookies_env)
+
+    try:
+        with open(COOKIE_PATH, "wb") as f:
+            f.write(decoded)
+        print(f"[cookies] Loaded {len(decoded)} decoded bytes into {COOKIE_PATH}.")
+        return True
+    except Exception as e:
+        print(f"[cookies] Failed to write decoded cookies: {e}")
+        return False
+
+
+_cookies_ok = _load_cookies()
 
 
 def get_base_ydl_opts():
@@ -43,6 +94,36 @@ def health_check():
         "status": "online",
         "cookies_loaded": os.path.exists(COOKIE_PATH)
     }), 200
+
+
+# 1b. Non-sensitive cookie-file snapshot for debugging
+@app.route("/debug/cookies", methods=["GET"])
+def debug_cookies():
+    """Non-sensitive snapshot of the cookie file state — never echoes contents."""
+    env_set = bool(os.environ.get("YOUTUBE_COOKIES_B64", "").strip())
+    if not os.path.exists(COOKIE_PATH):
+        return jsonify({"exists": False, "env_set": env_set}), 200
+    try:
+        with open(COOKIE_PATH, "rb") as f:
+            raw = f.read()
+        utf8_ok = True
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            utf8_ok = False
+            text = ""
+        first_line = text.splitlines()[0] if text else ""
+        return jsonify({
+            "exists": True,
+            "env_set": env_set,
+            "size_bytes": len(raw),
+            "utf8_valid": utf8_ok,
+            "starts_with_hash": first_line.startswith("#"),
+            "line_count": text.count("\n") if text else 0,
+            "header_preview": first_line[:40] if first_line.startswith("#") else "",
+        }), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 # 2. Metadata endpoint for getVideoDetails()
