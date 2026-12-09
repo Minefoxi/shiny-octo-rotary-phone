@@ -1,6 +1,9 @@
 import os
+import json
 import shutil
 import tempfile
+import urllib.parse
+import urllib.request
 from flask import Flask, request, jsonify, send_file, after_this_request
 import yt_dlp
 
@@ -35,7 +38,6 @@ def _load_cookies():
         print("[cookies] YOUTUBE_COOKIES env var is empty — running without cookies.", flush=True)
         return False
 
-    # Normalize Windows (\r\n) line endings to Unix (\n) and handle literal '\n' if pasted on one line
     normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
     if "\n" not in normalized and "\\n" in normalized:
         normalized = normalized.replace("\\n", "\n")
@@ -90,6 +92,32 @@ def get_base_ydl_opts():
 
 
 # ---------------------------------------------------------------------------
+# URL helpers
+# ---------------------------------------------------------------------------
+
+def _normalize_youtube_url(url):
+    """
+    Accepts any of:
+      - full URL:    https://www.youtube.com/watch?v=ID   or  https://youtu.be/ID
+      - bare ID:     dQw4w9WgXcQ                          (11 chars)
+      - path frag:   watch?v=ID   /   /watch?v=ID
+    Returns a full https://www.youtube.com/... URL, or None if it can't be parsed.
+    """
+    if not url:
+        return None
+    url = url.strip()
+    if not url:
+        return None
+    if url.startswith(("http://", "https://")):
+        return url
+    # Bare 11-char YouTube video ID
+    if len(url) == 11 and all(c.isalnum() or c in "-_" for c in url):
+        return f"https://www.youtube.com/watch?v={url}"
+    # Path fragment such as "watch?v=ID" or "/watch?v=ID"
+    return f"https://www.youtube.com/{url.lstrip('/')}"
+
+
+# ---------------------------------------------------------------------------
 # Routes
 # ---------------------------------------------------------------------------
 
@@ -140,15 +168,52 @@ def get_info():
     if not url:
         return jsonify({"error": "Missing URL"}), 400
 
+    full_url = _normalize_youtube_url(url)
+    if not full_url:
+        return jsonify({"error": "Invalid URL"}), 400
+
+    # 1. Fast, zero-memory oEmbed lookup — no yt-dlp startup.
+    #    Correct endpoint: https://www.youtube.com/oembed?url=<encoded>&format=json
+    try:
+        oembed_url = "https://www.youtube.com/oembed?" + urllib.parse.urlencode({
+            "url": full_url,
+            "format": "json",
+        })
+        req = urllib.request.Request(
+            oembed_url,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            meta = json.loads(resp.read().decode("utf-8"))
+            author = meta.get("author_name")
+            # Return both 'author' and 'uploader' so the Apps Script frontend
+            # works whether it reads data.author or data.uploader.
+            return jsonify({
+                "title": meta.get("title"),
+                "author": author,
+                "uploader": author,
+                "thumbnail": meta.get("thumbnail_url"),
+                "duration": None,  # oEmbed doesn't expose duration
+            }), 200
+    except Exception as e:
+        print(f"[info] oEmbed failed, falling back to yt-dlp: {e}", flush=True)
+
+    # 2. Fallback to yt-dlp for age-restricted / private videos or duration.
     ydl_opts = get_base_ydl_opts()
-    ydl_opts["skip_download"] = True
+    ydl_opts.update({
+        "skip_download": True,
+        "noplaylist": True,
+        "extractor_args": {"youtube": {"skip": ["dash", "hls"]}},
+    })
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+            info = ydl.extract_info(full_url, download=False)
+            author = info.get("uploader") or info.get("channel")
             return jsonify({
                 "title": info.get("title"),
-                "author": info.get("uploader") or info.get("channel"),
+                "author": author,
+                "uploader": author,
                 "thumbnail": info.get("thumbnail"),
                 "duration": info.get("duration"),
             }), 200
@@ -162,6 +227,10 @@ def download_audio():
     url = data.get("url") or request.form.get("url") or request.args.get("url")
     if not url:
         return jsonify({"error": "Missing URL"}), 400
+
+    full_url = _normalize_youtube_url(url)
+    if not full_url:
+        return jsonify({"error": "Invalid URL"}), 400
 
     temp_dir = tempfile.mkdtemp()
     output_template = os.path.join(temp_dir, "%(id)s.%(ext)s")
@@ -179,7 +248,7 @@ def download_audio():
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+            info = ydl.extract_info(full_url, download=True)
             video_id = info.get("id")
             raw_title = info.get("title", "download")
             m4a_path = os.path.join(temp_dir, f"{video_id}.m4a")
