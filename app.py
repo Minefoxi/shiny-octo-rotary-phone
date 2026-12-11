@@ -79,6 +79,25 @@ def get_base_ydl_opts():
     opts = {
         "quiet": True,
         "no_warnings": True,
+        'writethumbnail': True,  # Required for EmbedThumbnail to work in Python API
+        'postprocessors': [
+            {
+                'key': 'FFmpegExtractAudio',
+                'preferredcodec': 'm4a',
+            },
+            {
+                'key': 'FFmpegThumbnailsConvertor',
+                'format': 'jpg',  # Converts WebP thumbnail to JPG
+            },
+            {
+                'key': 'FFmpegMetadata',
+                'add_metadata': True,
+            },
+            {
+                'key': 'EmbedThumbnail',  # Injects the JPG into the M4A
+                'already_have_thumbnail': False,
+            },
+        ],
     }
     if os.path.exists(COOKIE_PATH):
         if _is_cookie_file_valid():
